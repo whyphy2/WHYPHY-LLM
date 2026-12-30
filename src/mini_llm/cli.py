@@ -1,4 +1,4 @@
-"""Unified CLI entrypoint for `mini-llm` covering the entire LLM lifecycle."""
+"""Unified CLI entrypoint for `mini-llm` covering Proyek 1 (Stories) and Proyek 2 (Code v2)."""
 
 from __future__ import annotations
 
@@ -8,10 +8,16 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from mini_llm.config import get_preset
-from mini_llm.data import DEFAULT_SYSTEM_PROMPT, iter_raw_stories, prepare_data, tokenize_all_data
+from mini_llm.config import MODEL_PRESETS, get_preset
+from mini_llm.data import iter_raw_stories, prepare_data, tokenize_all_data
 from mini_llm.device import get_peak_rss_mb, resolve_device
-from mini_llm.generate import ChatSession, generate_completion
+from mini_llm.eval_code import evaluate_code_checkpoint, format_eval_code_report
+from mini_llm.generate import (
+    ChatSession,
+    generate_completion,
+    generate_fim,
+    resolve_system_prompt,
+)
 from mini_llm.inspect_tools import (
     benchmark_checkpoint_isolated,
     format_attention_ascii,
@@ -22,8 +28,19 @@ from mini_llm.inspect_tools import (
     format_token_inspection,
 )
 from mini_llm.quantize import QUANT_INT8, load_checkpoint, quantize_model_int8, save_checkpoint
+from mini_llm.self_code_data import (
+    build_self_code_dataset,
+    import_local_code,
+    iter_code_tokenizer_texts,
+    tokenize_code_all_data,
+)
 from mini_llm.tokenizer import BPETokenizer
 from mini_llm.train import run_pretrain, run_sft
+
+
+def _default_tokenizer_path(runs_dir: str | Path, vocab_size: int, is_code: bool) -> Path:
+    prefix = "tokenizer_code_v" if is_code else "tokenizer_v"
+    return Path(runs_dir) / f"{prefix}{vocab_size}.json"
 
 
 def _cmd_prepare_data(args: argparse.Namespace) -> int:
@@ -40,25 +57,57 @@ def _cmd_prepare_data(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_build_self_code_data(args: argparse.Namespace) -> int:
+    stats = build_self_code_dataset(
+        data_dir=args.data_dir,
+        n_pretrain=args.n_pretrain,
+        n_val=args.n_val,
+        n_sft=args.n_sft,
+        n_sft_val=args.n_sft_val,
+        n_fim_val=args.n_fim_val,
+        seed=args.seed,
+    )
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
+def _cmd_import_local_code(args: argparse.Namespace) -> int:
+    stats = import_local_code(
+        source_dir=args.source,
+        data_dir=args.data_dir,
+        sft_file=args.sft_file,
+    )
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
 def _cmd_train_tokenizer(args: argparse.Namespace) -> int:
     raw_train = Path(args.data_dir) / "raw" / "pretrain_train.jsonl"
     if not raw_train.exists():
-        raise FileNotFoundError(f"Missing {raw_train}. Run `mini-llm prepare-data` first.")
-    out_path = Path(args.out) if args.out else Path(args.runs_dir) / f"tokenizer_v{args.vocab_size}.json"
-    print(f"[train-tokenizer] Training Byte-Level BPE (vocab_size={args.vocab_size}, max_chars={args.max_chars:,})...")
+        raise FileNotFoundError(
+            f"Missing {raw_train}. Run `mini-llm prepare-data` or `mini-llm build-self-code-data` first."
+        )
+    is_code = args.mode == "code"
+    out_path = Path(args.out) if args.out else _default_tokenizer_path(args.runs_dir, args.vocab_size, is_code)
+    print(
+        f"[train-tokenizer] Training Byte-Level BPE (mode={args.mode}, vocab_size={args.vocab_size}, "
+        f"max_chars={args.max_chars:,})..."
+    )
+    texts = iter_code_tokenizer_texts(args.data_dir) if is_code else iter_raw_stories(raw_train)
     tok = BPETokenizer.train(
-        iter_raw_stories(raw_train),
+        texts,
         vocab_size=args.vocab_size,
         max_chars=args.max_chars,
         seed=args.seed,
+        mode=args.mode,
     )
     tok.save(out_path)
-    print(f"[train-tokenizer] Saved {tok.vocab_size} tokens ({len(tok.merges)} merges) -> {out_path}")
+    print(f"[train-tokenizer] Saved {tok.vocab_size} tokens ({len(tok.merges)} merges, mode={args.mode}) -> {out_path}")
     return 0
 
 
 def _cmd_tokenize_data(args: argparse.Namespace) -> int:
-    tok_path = Path(args.tokenizer) if args.tokenizer else Path(args.runs_dir) / f"tokenizer_v{args.vocab_size}.json"
+    tok_path = Path(args.tokenizer) if args.tokenizer else _default_tokenizer_path(args.runs_dir, args.vocab_size, False)
     tok = BPETokenizer.load(tok_path)
     print(f"[tokenize-data] Loaded tokenizer ({tok.vocab_size} tokens) from {tok_path}")
     stats = tokenize_all_data(tok, data_dir=args.data_dir, max_seq_len=args.max_seq_len)
@@ -66,9 +115,31 @@ def _cmd_tokenize_data(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tokenize_code_data(args: argparse.Namespace) -> int:
+    tok_path = Path(args.tokenizer) if args.tokenizer else _default_tokenizer_path(args.runs_dir, args.vocab_size, True)
+    tok = BPETokenizer.load(tok_path)
+    print(
+        f"[tokenize-code-data] Loaded tokenizer ({tok.vocab_size} tokens, mode={tok.pretoken_mode}) from {tok_path}"
+    )
+    stats = tokenize_code_all_data(
+        tok,
+        data_dir=args.data_dir,
+        max_seq_len=args.max_seq_len,
+        fim_rate=args.fim_rate,
+        seed=args.seed,
+    )
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
 def _cmd_pretrain(args: argparse.Namespace) -> int:
     model_cfg, train_cfg, _ = get_preset(args.preset)
-    tok_path = Path(args.tokenizer) if args.tokenizer else Path(args.runs_dir) / f"tokenizer_v{model_cfg.vocab_size}.json"
+    is_code = model_cfg.name.startswith("code-")
+    tok_path = (
+        Path(args.tokenizer)
+        if args.tokenizer
+        else _default_tokenizer_path(args.runs_dir, model_cfg.vocab_size, is_code)
+    )
     tok = BPETokenizer.load(tok_path)
 
     proc_dir = Path(args.data_dir) / f"processed_v{tok.vocab_size}"
@@ -139,6 +210,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         loaded.tokenizer,
         stage=loaded.stage,
         quantization=QUANT_INT8,
+        system_prompt=loaded.system_prompt,
     )
     print(f"[quantize] Saved INT8 checkpoint -> {out_path}")
 
@@ -178,14 +250,60 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_complete_fim(args: argparse.Namespace) -> int:
+    device = resolve_device(args.device)
+    loaded = load_checkpoint(args.checkpoint, device=device)
+    # Allow escaped newlines in CLI flags like --prefix "def add(a, b):\n    "
+    prefix = args.prefix.replace("\\n", "\n")
+    suffix = args.suffix.replace("\\n", "\n")
+
+    res = generate_fim(
+        model=loaded.model,
+        tokenizer=loaded.tokenizer,
+        prefix=prefix,
+        suffix=suffix,
+        max_new_tokens=args.max_tokens,
+        temperature=args.temp,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        device=device,
+        seed=args.seed,
+    )
+    print("=== FIM Filled Middle ===")
+    print(res.text)
+    print("\n=== Reconstructed Code ===")
+    print(prefix + res.text + suffix)
+    print(
+        f"\n[stats: {res.generated_tokens} tokens | {res.tokens_per_sec:.1f} tok/s | "
+        f"stop={res.stopped_by} | rss={get_peak_rss_mb():.0f} MB]"
+    )
+    return 0
+
+
+def _cmd_eval_code(args: argparse.Namespace) -> int:
+    report = evaluate_code_checkpoint(
+        checkpoint_path=args.checkpoint,
+        val_file=args.val_file,
+        fim_file=args.fim_file,
+        device_name=args.device,
+        prompt_mode=args.prompt_mode,
+        max_val_per_lang=args.max_val_per_lang,
+        max_fim_samples=args.max_fim,
+        max_new_tokens=args.max_tokens,
+    )
+    print(format_eval_code_report(report))
+    return 0
+
+
 def _cmd_chat(args: argparse.Namespace) -> int:
     device = resolve_device(args.device)
     loaded = load_checkpoint(args.checkpoint, device=device)
     weight_mb = loaded.model.weight_memory_bytes() / (1024.0 * 1024.0)
+    system_prompt = resolve_system_prompt(args.system, loaded.system_prompt, loaded.tokenizer)
 
     print(
         f"Loaded {loaded.quantization} model ({loaded.model.count_parameters():,} params | "
-        f"{weight_mb:.2f} MB weights | stage={loaded.stage} | device={device.type})"
+        f"{weight_mb:.2f} MB weights | stage={loaded.stage} | mode={loaded.tokenizer.pretoken_mode} | device={device.type})"
     )
     print("Commands: /reset  /inspect on|off  /stats  /quit\n")
 
@@ -193,7 +311,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         model=loaded.model,
         tokenizer=loaded.tokenizer,
         device=device,
-        system_prompt=args.system,
+        system_prompt=system_prompt,
         max_new_tokens=args.max_tokens,
         temperature=args.temp,
         top_k=args.top_k,
@@ -316,14 +434,15 @@ def _cmd_inspect_memory(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    preset_choices = sorted(MODEL_PRESETS)
     parser = argparse.ArgumentParser(
         prog="mini-llm",
-        description="Memory-efficient modern Mini-LLM built from scratch in PyTorch.",
+        description="WHYPHY-LLM: Memory-efficient modern Mini-LLM built from scratch in PyTorch (Stories v1 + Self-Made Code v2).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # prepare-data
-    p_prep = sub.add_parser("prepare-data", help="Stream curated TinyStories & TinyStoriesInstruct subsets")
+    # prepare-data (v1 TinyStories)
+    p_prep = sub.add_parser("prepare-data", help="Stream curated TinyStories & TinyStoriesInstruct subsets (v1)")
     p_prep.add_argument("--data-dir", default="data")
     p_prep.add_argument("--max-stories", type=int, default=180_000)
     p_prep.add_argument("--max-val-stories", type=int, default=4_000)
@@ -333,18 +452,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--keep-parquet", action="store_true")
     p_prep.set_defaults(func=_cmd_prepare_data)
 
+    # build-self-code-data (v2 100% offline self-made 4-language dataset)
+    p_bcode = sub.add_parser(
+        "build-self-code-data",
+        help="Generate 100% offline verified 4-language bilingual (ID/EN) code dataset (zero public downloads)",
+    )
+    p_bcode.add_argument("--data-dir", default="data/code")
+    p_bcode.add_argument("--n-pretrain", type=int, default=10_000)
+    p_bcode.add_argument("--n-val", type=int, default=800)
+    p_bcode.add_argument("--n-sft", type=int, default=10_000)
+    p_bcode.add_argument("--n-sft-val", type=int, default=600)
+    p_bcode.add_argument("--n-fim-val", type=int, default=160)
+    p_bcode.add_argument("--seed", type=int, default=42)
+    p_bcode.set_defaults(func=_cmd_build_self_code_data)
+
+    # import-local-code (v2 user custom code importer)
+    p_imp = sub.add_parser(
+        "import-local-code",
+        help="Import your own local .py/.js/.ts/.sql files (and optional SFT JSONL) into data/code/raw/",
+    )
+    p_imp.add_argument("--source", required=True)
+    p_imp.add_argument("--sft-file", default=None)
+    p_imp.add_argument("--data-dir", default="data/code")
+    p_imp.set_defaults(func=_cmd_import_local_code)
+
     # train-tokenizer
-    p_tok = sub.add_parser("train-tokenizer", help="Train Byte-Level BPE tokenizer from scratch")
+    p_tok = sub.add_parser("train-tokenizer", help="Train Byte-Level BPE tokenizer from scratch (v1 or code mode)")
     p_tok.add_argument("--data-dir", default="data")
     p_tok.add_argument("--runs-dir", default="runs")
     p_tok.add_argument("--vocab-size", type=int, default=4096)
+    p_tok.add_argument("--mode", default="v1", choices=["v1", "code"])
     p_tok.add_argument("--max-chars", type=int, default=12_000_000)
     p_tok.add_argument("--seed", type=int, default=42)
     p_tok.add_argument("--out", default=None)
     p_tok.set_defaults(func=_cmd_train_tokenizer)
 
-    # tokenize-data
-    p_tdata = sub.add_parser("tokenize-data", help="Encode datasets to uint16 memmap & packed SFT tensors")
+    # tokenize-data (v1)
+    p_tdata = sub.add_parser("tokenize-data", help="Encode v1 datasets to uint16 memmap & packed SFT tensors")
     p_tdata.add_argument("--data-dir", default="data")
     p_tdata.add_argument("--runs-dir", default="runs")
     p_tdata.add_argument("--vocab-size", type=int, default=4096)
@@ -352,9 +496,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tdata.add_argument("--max-seq-len", type=int, default=512)
     p_tdata.set_defaults(func=_cmd_tokenize_data)
 
+    # tokenize-code-data (v2 with FIM + heterogeneous SFT)
+    p_tcode = sub.add_parser(
+        "tokenize-code-data",
+        help="Encode v2 code datasets with 50% PSM FIM pretraining & bilingual SFT + FIM replay",
+    )
+    p_tcode.add_argument("--data-dir", default="data/code")
+    p_tcode.add_argument("--runs-dir", default="runs")
+    p_tcode.add_argument("--vocab-size", type=int, default=4096)
+    p_tcode.add_argument("--tokenizer", default=None)
+    p_tcode.add_argument("--max-seq-len", type=int, default=768)
+    p_tcode.add_argument("--fim-rate", type=float, default=0.5)
+    p_tcode.add_argument("--seed", type=int, default=42)
+    p_tcode.set_defaults(func=_cmd_tokenize_code_data)
+
     # pretrain
     p_pre = sub.add_parser("pretrain", help="Stage 1: Pretrain base language model")
-    p_pre.add_argument("--preset", default="small", choices=["micro", "tiny", "small"])
+    p_pre.add_argument("--preset", default="small", choices=preset_choices)
     p_pre.add_argument("--data-dir", default="data")
     p_pre.add_argument("--runs-dir", default="runs")
     p_pre.add_argument("--tokenizer", default=None)
@@ -370,9 +528,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.set_defaults(func=_cmd_pretrain)
 
     # sft
-    p_sft = sub.add_parser("sft", help="Stage 2: Supervised fine-tuning for chat/instruction following")
+    p_sft = sub.add_parser("sft", help="Stage 2: Supervised fine-tuning with length-bucketed batching")
     p_sft.add_argument("--checkpoint", required=True)
-    p_sft.add_argument("--preset", default=None, choices=["micro", "tiny", "small"])
+    p_sft.add_argument("--preset", default=None, choices=preset_choices)
     p_sft.add_argument("--data-dir", default="data")
     p_sft.add_argument("--train-pt", default=None)
     p_sft.add_argument("--val-pt", default=None)
@@ -396,7 +554,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.set_defaults(func=_cmd_quantize)
 
     # generate
-    p_gen = sub.add_parser("generate", help="Generate text completion from a base checkpoint")
+    p_gen = sub.add_parser("generate", help="Generate text/code completion from a checkpoint")
     p_gen.add_argument("--checkpoint", required=True)
     p_gen.add_argument("--prompt", required=True)
     p_gen.add_argument("--max-tokens", type=int, default=160)
@@ -407,6 +565,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--seed", type=int, default=None)
     p_gen.set_defaults(func=_cmd_generate)
 
+    # complete-fim
+    p_fim = sub.add_parser("complete-fim", help="Fill-in-the-Middle (FIM) code completion between prefix and suffix")
+    p_fim.add_argument("--checkpoint", required=True)
+    p_fim.add_argument("--prefix", required=True)
+    p_fim.add_argument("--suffix", default="")
+    p_fim.add_argument("--max-tokens", type=int, default=160)
+    p_fim.add_argument("--temp", type=float, default=0.2)
+    p_fim.add_argument("--top-k", type=int, default=40)
+    p_fim.add_argument("--top-p", type=float, default=0.9)
+    p_fim.add_argument("--device", default="auto")
+    p_fim.add_argument("--seed", type=int, default=None)
+    p_fim.set_defaults(func=_cmd_complete_fim)
+
+    # eval-code
+    p_ev = sub.add_parser("eval-code", help="Evaluate code model (4-lang PPL, Python sandbox, delimiter lexer, FIM)")
+    p_ev.add_argument("--checkpoint", required=True)
+    p_ev.add_argument("--val-file", default="data/code/raw/pretrain_val.jsonl")
+    p_ev.add_argument("--fim-file", default="data/code/raw/fim_val.jsonl")
+    p_ev.add_argument("--prompt-mode", default="auto", choices=["auto", "base", "chat"])
+    p_ev.add_argument("--max-val-per-lang", type=int, default=80)
+    p_ev.add_argument("--max-fim", type=int, default=40)
+    p_ev.add_argument("--max-tokens", type=int, default=160)
+    p_ev.add_argument("--device", default="cpu")
+    p_ev.set_defaults(func=_cmd_eval_code)
+
     # chat
     p_chat = sub.add_parser("chat", help="Interactive multi-turn chat in terminal")
     p_chat.add_argument("--checkpoint", required=True)
@@ -416,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--top-k", type=int, default=40)
     p_chat.add_argument("--top-p", type=float, default=0.9)
     p_chat.add_argument("--max-tokens", type=int, default=180)
-    p_chat.add_argument("--system", default=DEFAULT_SYSTEM_PROMPT)
+    p_chat.add_argument("--system", default=None)
     p_chat.set_defaults(func=_cmd_chat)
 
     # inspect subcommands

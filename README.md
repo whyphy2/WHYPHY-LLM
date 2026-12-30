@@ -1,30 +1,30 @@
-# `mini-llm`: Mini-LLM Hemat Memori dari Nol (PyTorch)
+# `WHYPHY-LLM` (`mini-llm`): Mini-LLM Hemat Memori dari Nol (PyTorch)
 
-Proyek pembelajaran & eksperimen membangun **Large Language Model (LLM) modern dari nol** tanpa wrapper *black-box* (tanpa Hugging Face `Trainer`/`AutoModel`), dirancang agar hemat memori saat training di **Apple M2 16 GB** dan dapat dijalankan sangat ringan di **PC berspesifikasi rendah (CPU-only, RAM 4–8 GB)**.
+Repositori pembangunan **Large Language Model (LLM) modern 100% dari nol** tanpa wrapper *black-box* (tanpa Hugging Face `Trainer`/`AutoModel`), hemat memori saat dilatih di **Apple M2 16 GB**, dan berjalan super ringan di **PC spek rendah (CPU-only, RAM 4–8 GB)** lewat kuantisasi INT8 tulis sendiri.
 
-## Peta Membaca Kode (Urutan Belajar Cara Kerja LLM)
+Mencakup dua edisi yang saling kompatibel penuh:
+- **Proyek 1 (`v1` — Stories Edition):** Fondasi LLM dari nol (BPE, RMSNorm, RoPE, GQA + KV-cache, SwiGLU, Weight Tying, Pretrain + Chat SFT, INT8, 5 mode inspeksi ASCII) pada `TinyStories`.
+- **Proyek 2 (`v2` — 100% Self-Made Code Edition):** **Nol bobot pihak ketiga & nol unduhan dataset publik!** Dataset 100% buatan sendiri & terverifikasi otomatis lintas **Python, JavaScript, TypeScript, dan SQL** dengan penjelasan **bilingual (Bahasa Indonesia + Inggris)**, ditambah **Code-Aware BPE + FIM (*Fill-in-the-Middle*)**, **QK-Norm**, *length-bucketed SFT*, impor kode lokal, dan evaluator kode otomatis (`eval-code`).
 
-Setiap file di `src/mini_llm/` memiliki satu tanggung jawab yang jelas dan bisa dibaca berurutan dari atas ke bawah:
+## Peta Membaca Kode (Urutan Belajar)
 
-1. `src/mini_llm/tokenizer.py` — **Byte-Level BPE Tokenizer** dari nol (ruang ID eksplisit: `0..6` special tokens, `7..262` byte UTF-8, `263..vocab-1` merge BPE; nol `<unk>`).
-2. `src/mini_llm/model.py` — **Arsitektur Transformer Modern Hemat Memori**:
-   - `RMSNorm` (pre-norm tanpa bias)
-   - `RoPE` berbasis `cos`/`sin` riil (aman 100% di Apple MPS, CUDA, dan CPU)
-   - `CausalGroupedQueryAttention` (**GQA** memangkas memori KV-cache 3–4x + **jalur ganda**: kernel `SDPA` cepat saat training & rumus manual `QK^T / sqrt(d)` untuk belajar/inspeksi)
-   - `SwiGLU` feed-forward network
-   - **Weight Tying** (berbagi bobot antara embedding input & output `lm_head`)
-3. `src/mini_llm/data.py` — Pengunduhan streaming hemat disk (< 1.5 GB), konverter `TinyStoriesInstruct` menjadi percakapan natural & 2-turn, `uint16` `memmap` loader, dan **assistant-only loss masking** untuk SFT.
-4. `src/mini_llm/train.py` — Loop **Pretraining** (Tahap 1) & **Chat SFT** (Tahap 2) dengan AdamW, cosine LR, gradient accumulation, resume, dan penyimpanan aman saat Ctrl+C.
-5. `src/mini_llm/quantize.py` — **Kuantisasi INT8 per-channel dari nol** (`QuantizedLinear` & `QuantizedTiedEmbedding` yang mempertahankan weight tying, menyusutkan ukuran file & RAM bobot ~4x) + checkpoint mandiri aman (`weights_only=True`).
-6. `src/mini_llm/generate.py` & `src/mini_llm/inspect_tools.py` — Sampling autoregressive dengan KV-cache, chat multi-turn dengan *sliding-turn eviction*, dan 5 mode inspeksi ASCII di terminal.
+1. `src/mini_llm/tokenizer.py` — Byte-Level BPE dari nol (v1: 7 special token; v2 `code`: 10 special token termasuk `<|fim_prefix|>`, `<|fim_suffix|>`, `<|fim_middle|>`, dipercepat dengan *lazy max-heap* `heapq`).
+2. `src/mini_llm/model.py` — Transformer modern: `RMSNorm`, **QK-Norm** opsional, `RoPE` riil (aman MPS/CUDA/CPU), `CausalGroupedQueryAttention` (GQA + KV-cache + jalur ganda SDPA/manual), `SwiGLU`, dan Weight Tying.
+3. `src/mini_llm/self_code_textbook.py` & `src/mini_llm/self_code_data.py` — Dataset kode 100% offline: ~120+ pelajaran buku teks tulisan tangan (ID/EN), *compositional synthesizer* 12 keluarga × 12 domain dengan *domain-level holdout* (`recipes`/`workouts` khusus validasi), verifikasi `ast.parse()` + eksekusi, FIM 50% PSM, dan `import-local-code`.
+4. `src/mini_llm/train.py` — Pretraining & *length-bucketed* SFT dengan *assistant-only loss masking*, 10% FIM replay, resume, dan penyimpanan aman Ctrl+C.
+5. `src/mini_llm/quantize.py` — Kuantisasi INT8 per-channel dari nol (`QuantizedLinear` & `QuantizedTiedEmbedding`) + checkpoint mandiri aman (`weights_only=True`).
+6. `src/mini_llm/generate.py`, `src/mini_llm/eval_code.py`, & `src/mini_llm/inspect_tools.py` — KV-cache generation, `generate_fim()`, chat multi-turn bilingual, evaluator kode ber-sandbox AST ketat, dan 5 mode inspeksi ASCII.
 
 ## Preset Ukuran Model
 
-| Preset | Parameter | Bobot FP32 | Bobot INT8 | KV-Cache (FP16 / FP32) | Budget Pretrain | Kegunaan |
-|---|---:|---:|---:|---|---|---|
-| `micro` | ~0.5M | ~2.0 MB | ~0.5 MB | 64 KB / 128 KB | ~100K tok | Unit test & smoke test instan |
-| `tiny` | **~5.2M** | ~20.8 MB | **~5.5 MB** | 0.8 MB / 1.6 MB | ~12M tok | Latihan cepat (~10–15 mnt di M2) & PC spek rendah |
-| `small` | **~14.2M** | ~56.6 MB | **~15.0 MB** | 2.1 MB / 4.2 MB | ~45M tok | Kualitas cerita & chat lebih baik (~60–90 mnt di M2) |
+| Preset | Domain | Parameter | QK-Norm | Bobot FP32 | Bobot INT8 | KV-Cache (FP16 / FP32) | Budget Pretrain |
+|---|---|---:|:---:|---:|---:|---|---|
+| `micro` | v1 Stories | 500.352 | Tidak | 1,91 MiB | 0,49 MiB | 64 / 128 KiB | 100K tok |
+| `tiny` | v1 Stories | 5.205.248 | Tidak | 19,86 MiB | 5,01 MiB | 0,75 / 1,50 MiB | 12M tok |
+| `small` | v1 Stories | 14.162.304 | Tidak | 54,02 MiB | 13,59 MiB | 2,00 / 4,00 MiB | 45M tok |
+| `code-micro` | v2 Code | 500.480 | Ya | 1,91 MiB | 0,49 MiB | 128 / 256 KiB | 100K tok |
+| `code-nano` | v2 Code | 2.361.280 | Ya | 9,01 MiB | **2,28 MiB** | 0,50 / 1,00 MiB | 6M tok |
+| `code-tiny` | v2 Code | 5.205.632 | Ya | 19,86 MiB | **5,01 MiB** | 1,13 / 2,25 MiB | 12M tok |
 
 ## Instalasi
 
@@ -34,49 +34,55 @@ uv sync --python 3.11 --dev
 ```
 
 ### PC Spek Rendah (Windows / Linux CPU-Only)
-Agar tidak mengunduh wheel PyTorch CUDA (~2.5 GB), pasang PyTorch wheel CPU-only yang jauh lebih ringan:
 ```bash
 python -m venv .venv
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-# Linux: source .venv/bin/activate
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install numpy pyarrow
 pip install -e .
 ```
-Untuk sekadar menjalankan `chat` atau `generate` dari satu file checkpoint mandiri (`sft_int8.pt`) yang sudah dilatih, `pyarrow` bahkan tidak diperlukan saat runtime (di-import *lazy* khusus perintah data).
 
-## Alur Menjalankan dari Nol sampai Chat INT8
+## Alur Proyek 2: `WHYPHY-LLM v2` (100% Offline, 4 Bahasa + Bilingual ID/EN)
 
 ```bash
-# 1. Unduh sampel TinyStories + streaming TinyStoriesInstruct (hemat disk)
+# 1. Buat dataset kode 100% buatan sendiri & terverifikasi (offline, nol unduhan)
+uv run mini-llm build-self-code-data --data-dir data/code
+
+# (Opsional) Tambahkan file .py/.js/.ts/.sql milikmu sendiri
+uv run mini-llm import-local-code --source /path/ke/proyekmu --data-dir data/code
+
+# 2. Latih Code-Aware BPE tokenizer (4.096 token + 3 token FIM)
+uv run mini-llm train-tokenizer --data-dir data/code --vocab-size 4096 --mode code
+
+# 3. Tokenisasi dengan 50% PSM FIM + SFT bilingual (termasuk 10% FIM replay)
+uv run mini-llm tokenize-code-data --data-dir data/code --vocab-size 4096 --max-seq-len 768
+
+# 4. Tahap 1: Pretraining otak dari nol (~10-14 mnt di M2 GPU)
+uv run mini-llm pretrain --preset code-tiny --data-dir data/code
+
+# 5. Tahap 2: Bilingual Code Chat SFT (~6-10 mnt di M2 GPU)
+uv run mini-llm sft --checkpoint runs/code-tiny/best.pt --data-dir data/code
+
+# 6. Kuantisasi ke INT8 (~5,09 MiB) + benchmark FP32 vs INT8
+uv run mini-llm quantize --checkpoint runs/code-tiny/sft_best.pt --out runs/code-tiny/sft_int8.pt --val-data data/code/processed_v4096/sft_val.pt
+
+# 7. Evaluasi kode otomatis (4-lang PPL, Python AST + sandbox, delimiter JS/TS/SQL, FIM)
+uv run mini-llm eval-code --checkpoint runs/code-tiny/sft_int8.pt --device cpu
+
+# 8. Coba Chat Bilingual (ID/EN) & Fill-in-the-Middle autocomplete!
+uv run mini-llm chat --checkpoint runs/code-tiny/sft_int8.pt --device cpu --inspect
+uv run mini-llm complete-fim --checkpoint runs/code-tiny/sft_int8.pt --prefix "# Language: python\ndef sum_even(nums: list[int]) -> int:\n    " --suffix "\n    return total"
+```
+
+## Alur Proyek 1: Stories Edition (`v1`)
+
+```bash
 uv run mini-llm prepare-data
-
-# 2. Latih tokenizer Byte-Level BPE (4.096 token, dipakai bersama oleh tiny & small)
-uv run mini-llm train-tokenizer --vocab-size 4096
-
-# 3. Kompilasi dataset menjadi uint16 memmap & paket SFT
+uv run mini-llm train-tokenizer --vocab-size 4096 --mode v1
 uv run mini-llm tokenize-data --vocab-size 4096
-
-# 4. Tahap 1: Pretraining base model (mulai dari tiny ~10-15 mnt, atau small ~60-90 mnt)
 uv run mini-llm pretrain --preset tiny
-# (Jika terhenti / Ctrl+C, lanjutkan dengan --resume)
-
-# 5. Tahap 2: Chat / Instruction SFT (assistant-only loss masking)
 uv run mini-llm sft --checkpoint runs/tiny/best.pt
-
-# 6. Kuantisasi ke INT8 dari nol + benchmark FP32 vs INT8 lintas subproses
-uv run mini-llm quantize --checkpoint runs/tiny/sft_best.pt --val-data data/processed_v4096/sft_val.pt
-
-# 7. Coba text completion (base model) & chat interaktif (INT8 di CPU/GPU)
-uv run mini-llm generate --checkpoint runs/tiny/best.pt --prompt "Once upon a time, a brave"
-uv run mini-llm chat --checkpoint runs/tiny/sft_best_int8.pt --inspect
-
-# 8. Mode Inspeksi ("mengintip isi otak" model)
-uv run mini-llm inspect tokens "Once upon a time, a tiny robot"
-uv run mini-llm inspect next --checkpoint runs/tiny/best.pt "Once upon a time, a little"
-uv run mini-llm inspect attn --checkpoint runs/tiny/best.pt "Lily lost her red ball"
-uv run mini-llm inspect history runs/tiny/metrics.jsonl
-uv run mini-llm inspect memory --checkpoint runs/tiny/sft_best.pt --quantized runs/tiny/sft_best_int8.pt
+uv run mini-llm quantize --checkpoint runs/tiny/sft_best.pt --out runs/tiny/sft_int8.pt --val-data data/processed_v4096/sft_val.pt
+uv run mini-llm chat --checkpoint runs/tiny/sft_int8.pt --device cpu --inspect
 ```
 
 ## Pengujian Otomatis

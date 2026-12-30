@@ -135,6 +135,38 @@ def evaluate_pretrain_loss(
     return float(sum(losses) / max(1, len(losses)))
 
 
+def _build_bucketed_micro_batches(
+    ds: SFTDataset,
+    valid_indices: list[int],
+    micro_batch_size: int,
+    n_epochs: int,
+    seed: int,
+) -> list[list[int]]:
+    """Build deterministic per-epoch length-bucketed micro-batches (resume-safe across epochs)."""
+    if not valid_indices:
+        raise ValueError("No valid SFT examples remain after filtering by max_seq_len")
+    all_batches: list[list[int]] = []
+    for epoch in range(max(1, n_epochs)):
+        rng = random.Random(seed + epoch)
+        # Mild jitter around true length preserves tight length grouping while varying pairings across epochs
+        keyed = [(ds.example_length(idx) + rng.randint(-12, 12), idx) for idx in valid_indices]
+        keyed.sort(key=lambda pair: (pair[0], pair[1]))
+        ordered = [idx for _, idx in keyed]
+
+        epoch_batches: list[list[int]] = []
+        for pos in range(0, len(ordered), micro_batch_size):
+            chunk = ordered[pos : pos + micro_batch_size]
+            if len(chunk) < micro_batch_size:
+                # Pad trailing partial micro-batch from the same length tail so epoch boundaries stay aligned
+                need = micro_batch_size - len(chunk)
+                tail_pool = ordered[max(0, len(ordered) - micro_batch_size) :]
+                chunk = chunk + [tail_pool[i % len(tail_pool)] for i in range(need)]
+            epoch_batches.append(chunk)
+        rng.shuffle(epoch_batches)
+        all_batches.extend(epoch_batches)
+    return all_batches
+
+
 @torch.no_grad()
 def evaluate_sft_loss(
     model: MiniLLM,
@@ -144,13 +176,18 @@ def evaluate_sft_loss(
     device: torch.device,
     dtype: torch.dtype,
     manual_attn: bool = False,
+    valid_indices: list[int] | None = None,
 ) -> float:
     model.eval()
     losses: list[float] = []
-    total_examples = len(val_ds)
+    pool = valid_indices if valid_indices is not None else list(range(len(val_ds)))
+    total_examples = len(pool)
+    if total_examples == 0:
+        model.train()
+        return float("nan")
     for b_idx in range(eval_batches):
         start = (b_idx * batch_size) % total_examples
-        batch_examples = [val_ds[(start + i) % total_examples] for i in range(min(batch_size, total_examples))]
+        batch_examples = [val_ds[pool[(start + i) % total_examples]] for i in range(min(batch_size, total_examples))]
         x, y = collate_sft_batch(batch_examples, device=device)
         if int((y != -100).sum().item()) == 0:
             continue
@@ -373,17 +410,15 @@ def run_sft(
     train_ds = SFTDataset(train_sft_pt)
     val_ds = SFTDataset(val_sft_pt)
 
-    examples_per_step = sft_cfg.micro_batch_size * sft_cfg.grad_accum_steps
-    steps_per_epoch = max(1, math.ceil(len(train_ds) / examples_per_step))
-    max_steps = (steps_per_epoch * sft_cfg.epochs) if max_steps_override is None else max_steps_override
-
     start_step = 0
     best_val_loss = float("inf")
+    system_prompt: str | None = train_ds.system_prompt
 
     if resume and latest_path.exists():
         loaded = load_checkpoint(latest_path, device=device, load_train_state=True)
         model = loaded.model
         tokenizer = loaded.tokenizer
+        system_prompt = system_prompt or loaded.system_prompt
         optimizer = build_optimizer(model, lr=sft_cfg.lr, weight_decay=sft_cfg.weight_decay)
         if loaded.train_state:
             optimizer.load_state_dict(loaded.train_state["optimizer_state"])
@@ -391,15 +426,33 @@ def run_sft(
             best_val_loss = float(loaded.train_state["best_val_loss"])
             if "torch_rng_state" in loaded.train_state:
                 torch.set_rng_state(loaded.train_state["torch_rng_state"].cpu())
-        print(f"[sft] Resumed from {latest_path} at step {start_step}/{max_steps} (best_val={best_val_loss:.4f})")
     else:
         loaded = load_checkpoint(base_checkpoint, device="cpu", load_train_state=False)
         tokenizer = loaded.tokenizer
+        system_prompt = system_prompt or loaded.system_prompt
         sft_model_cfg = loaded.config.with_dropout(sft_cfg.dropout)
         model = MiniLLM(sft_model_cfg)
         model.load_state_dict(loaded.model.state_dict())
         model.to(device)
         optimizer = build_optimizer(model, lr=sft_cfg.lr, weight_decay=sft_cfg.weight_decay)
+
+    train_valid_idxs, train_skipped = train_ds.valid_indices_for(model.config.max_seq_len)
+    val_valid_idxs, val_skipped = val_ds.valid_indices_for(model.config.max_seq_len)
+    if train_skipped > 0 or val_skipped > 0:
+        print(
+            f"[sft] Note: filtered {train_skipped} train / {val_skipped} val examples "
+            f"exceeding max_seq_len={model.config.max_seq_len}"
+        )
+    if not train_valid_idxs:
+        raise ValueError(f"No SFT training examples fit within max_seq_len={model.config.max_seq_len}")
+    if not val_valid_idxs:
+        raise ValueError(f"No SFT validation examples fit within max_seq_len={model.config.max_seq_len}")
+
+    micro_batches_per_epoch = math.ceil(len(train_valid_idxs) / sft_cfg.micro_batch_size)
+    steps_per_epoch = max(1, math.ceil(micro_batches_per_epoch / sft_cfg.grad_accum_steps))
+    max_steps = (steps_per_epoch * sft_cfg.epochs) if max_steps_override is None else max_steps_override
+    if resume and start_step > 0:
+        print(f"[sft] Resumed from {latest_path} at step {start_step}/{max_steps} (best_val={best_val_loss:.4f})")
 
     model.grad_checkpoint = grad_checkpoint
     model.train()
@@ -407,21 +460,19 @@ def run_sft(
     use_scaler = device.type == "cuda" and dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    # Deterministic shuffled index stream across epochs
-    py_rng = random.Random(sft_cfg.seed)
-    order: list[int] = []
-    for _ in range(max(1, math.ceil((max_steps * examples_per_step) / len(train_ds)) + 1)):
-        epoch_ids = list(range(len(train_ds)))
-        py_rng.shuffle(epoch_ids)
-        order.extend(epoch_ids)
-
-    cursor = start_step * examples_per_step
+    # Deterministic per-epoch length-bucketed micro-batch schedule (cuts padding waste & keeps resume exact)
+    needed_micros = max_steps * sft_cfg.grad_accum_steps
+    needed_epochs = max(sft_cfg.epochs, math.ceil(needed_micros / max(1, micro_batches_per_epoch)) + 1)
+    micro_batches = _build_bucketed_micro_batches(
+        train_ds, train_valid_idxs, sft_cfg.micro_batch_size, needed_epochs, sft_cfg.seed
+    )
+    batch_cursor = start_step * sft_cfg.grad_accum_steps
     final_train_loss = float("nan")
     t_start = time.perf_counter()
 
     print(
-        f"[sft] examples={len(train_ds):,} val={len(val_ds):,} "
-        f"device={device.type} dtype={dtype} steps={max_steps} dropout={sft_cfg.dropout}"
+        f"[sft] examples={len(train_valid_idxs):,} val={len(val_valid_idxs):,} "
+        f"device={device.type} dtype={dtype} steps={max_steps} dropout={sft_cfg.dropout} bucketed=True"
     )
 
     def _save_latest(step_done: int) -> None:
@@ -431,6 +482,7 @@ def run_sft(
             tokenizer,
             stage="sft",
             quantization=QUANT_NONE,
+            system_prompt=system_prompt,
             train_state={
                 "step": step_done,
                 "best_val_loss": best_val_loss,
@@ -452,8 +504,8 @@ def run_sft(
             step_tokens = 0
 
             for _ in range(sft_cfg.grad_accum_steps):
-                batch_idxs = [order[(cursor + i) % len(order)] for i in range(sft_cfg.micro_batch_size)]
-                cursor += sft_cfg.micro_batch_size
+                batch_idxs = micro_batches[batch_cursor % len(micro_batches)]
+                batch_cursor += 1
                 batch_examples = [train_ds[idx] for idx in batch_idxs]
                 x, y = collate_sft_batch(batch_examples, device=device)
                 step_tokens += int(x.numel())
@@ -489,13 +541,26 @@ def run_sft(
             val_loss_logged: float | None = None
             if step == 1 or step % sft_cfg.eval_interval == 0 or step == max_steps:
                 val_loss = evaluate_sft_loss(
-                    model, val_ds, sft_cfg.micro_batch_size, sft_cfg.eval_batches, device, dtype, manual_attn
+                    model,
+                    val_ds,
+                    sft_cfg.micro_batch_size,
+                    sft_cfg.eval_batches,
+                    device,
+                    dtype,
+                    manual_attn,
+                    valid_indices=val_valid_idxs,
                 )
                 val_loss_logged = val_loss
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
-                    # Save inference-clean dropout=0.0 copy for best SFT checkpoint
-                    save_checkpoint(best_path, model, tokenizer, stage="sft", quantization=QUANT_NONE)
+                    save_checkpoint(
+                        best_path,
+                        model,
+                        tokenizer,
+                        stage="sft",
+                        quantization=QUANT_NONE,
+                        system_prompt=system_prompt,
+                    )
 
             if step == 1 or step % sft_cfg.log_interval == 0 or val_loss_logged is not None or step == max_steps:
                 rss_mb = get_peak_rss_mb()
@@ -525,7 +590,14 @@ def run_sft(
                 break
 
     if not best_path.exists():
-        save_checkpoint(best_path, model, tokenizer, stage="sft", quantization=QUANT_NONE)
+        save_checkpoint(
+            best_path,
+            model,
+            tokenizer,
+            stage="sft",
+            quantization=QUANT_NONE,
+            system_prompt=system_prompt,
+        )
 
     return TrainSummary(
         stage="sft",

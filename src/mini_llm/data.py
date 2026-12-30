@@ -545,6 +545,7 @@ def tokenize_sft_file(
         "offsets": offsets_t,
         "max_seq_len": int(max_seq_len),
         "vocab_size": int(tokenizer.vocab_size),
+        "system_prompt": str(system_prompt),
     }
     torch.save(payload, out_path)
     return {
@@ -623,9 +624,27 @@ class SFTDataset:
         self.flat_ids: torch.Tensor = payload["flat_ids"]
         self.flat_masks: torch.Tensor = payload["flat_masks"]
         self.offsets: torch.Tensor = payload["offsets"]
+        raw_sp = payload.get("system_prompt")
+        self.system_prompt: str | None = str(raw_sp) if raw_sp is not None else None
         self.n_examples = int(len(self.offsets) - 1)
         if self.n_examples <= 0:
             raise ValueError(f"SFT dataset {pt_path} contains 0 usable examples")
+
+    def example_length(self, idx: int) -> int:
+        return int(self.offsets[idx + 1].item() - self.offsets[idx].item())
+
+    def valid_indices_for(self, max_seq_len: int) -> tuple[list[int], int]:
+        """Return (indices fitting within max_seq_len, skipped_count)."""
+        kept: list[int] = []
+        skipped = 0
+        for idx in range(self.n_examples):
+            seq_len = self.example_length(idx)
+            # Causal shift uses ids[:-1] (length seq_len - 1 <= max_seq_len)
+            if seq_len >= 2 and (seq_len - 1) <= max_seq_len:
+                kept.append(idx)
+            else:
+                skipped += 1
+        return kept, skipped
 
     def __len__(self) -> int:
         return self.n_examples

@@ -264,10 +264,13 @@ def _compute_validation_perplexity(
 
     if val_data.suffix == ".pt":
         sft_ds = SFTDataset(val_data)
+        valid_idxs, _ = sft_ds.valid_indices_for(model.config.max_seq_len)
         losses = []
-        n = len(sft_ds)
+        n = len(valid_idxs)
+        if n == 0:
+            return None
         for b in range(min(max_batches, max(1, n // 4))):
-            idxs = [(b * 4 + i) % n for i in range(min(4, n))]
+            idxs = [valid_idxs[(b * 4 + i) % n] for i in range(min(4, n))]
             x, y = collate_sft_batch([sft_ds[i] for i in idxs], device=device)
             if int((y != -100).sum().item()) == 0:
                 continue
@@ -294,7 +297,10 @@ def _run_single_checkpoint_benchmark(
     loaded = load_checkpoint(path, device=device)
     model = loaded.model.eval()
 
-    prompt_ids = [BOS_ID, *loaded.tokenizer.encode("Once upon a time, a little", allow_special=False)]
+    bench_prompt = (
+        "# Language: python\ndef " if loaded.tokenizer.pretoken_mode == "code" else "Once upon a time, a little"
+    )
+    prompt_ids = [BOS_ID, *loaded.tokenizer.encode(bench_prompt, allow_special=False)]
     # Warmup 2 tokens then benchmark `gen_tokens`
     _ = generate_tokens(model, loaded.tokenizer, prompt_ids, max_new_tokens=2, temperature=0.0, device=device)
     res = generate_tokens(

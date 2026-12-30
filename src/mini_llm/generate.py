@@ -15,6 +15,25 @@ from mini_llm.device import synchronize_device
 from mini_llm.model import MiniLLM
 from mini_llm.tokenizer import BOS_ID, EOS_ID, EOT_ID, BPETokenizer
 
+DEFAULT_CODE_SYSTEM_PROMPT = (
+    "You are WHYPHY-LLM, a compact coding assistant for Python, JavaScript, TypeScript, and SQL."
+)
+
+
+def resolve_system_prompt(
+    explicit: str | None,
+    checkpoint_prompt: str | None,
+    tokenizer: BPETokenizer,
+) -> str:
+    """Resolve chat system prompt: explicit CLI flag > checkpoint metadata > tokenizer mode default."""
+    if explicit:
+        return explicit
+    if checkpoint_prompt:
+        return checkpoint_prompt
+    if tokenizer.pretoken_mode == "code":
+        return DEFAULT_CODE_SYSTEM_PROMPT
+    return DEFAULT_SYSTEM_PROMPT
+
 
 @dataclass
 class StepInspectSnapshot:
@@ -227,6 +246,55 @@ def generate_completion(
         top_k=top_k,
         top_p=top_p,
         stop_ids=(EOS_ID,),
+        device=device,
+        seed=seed,
+        on_token=on_token,
+    )
+
+
+def generate_fim(
+    model: MiniLLM,
+    tokenizer: BPETokenizer,
+    prefix: str,
+    suffix: str,
+    max_new_tokens: int = 160,
+    temperature: float = 0.2,
+    top_k: int = 40,
+    top_p: float = 0.9,
+    device: str | torch.device = "cpu",
+    seed: int | None = None,
+    on_token: Callable[[str], None] | None = None,
+) -> GenerationResult:
+    """Fill-in-the-Middle (PSM) code completion preserving `[BOS, FIM_PREFIX, ..., FIM_SUFFIX, ..., FIM_MIDDLE]`."""
+    fim_prefix_id = tokenizer.fim_prefix_id
+    fim_suffix_id = tokenizer.fim_suffix_id
+    fim_middle_id = tokenizer.fim_middle_id
+
+    prefix_ids = tokenizer.encode(prefix, allow_special=False)
+    suffix_ids = tokenizer.encode(suffix, allow_special=False)
+
+    # Reserve 4 control tokens + generation room while always preserving the cursor neighborhood
+    max_ctx = model.config.max_seq_len
+    reserve_gen = min(max_new_tokens, max(16, max_ctx // 4))
+    max_body = max(4, max_ctx - 4 - reserve_gen)
+    if len(prefix_ids) + len(suffix_ids) > max_body:
+        # Prioritize keeping tokens closest to the cursor: tail of prefix & head of suffix
+        prefix_budget = min(len(prefix_ids), max(max_body // 2, max_body - len(suffix_ids)))
+        suffix_budget = max_body - prefix_budget
+        prefix_ids = prefix_ids[-prefix_budget:] if prefix_budget > 0 else []
+        suffix_ids = suffix_ids[:suffix_budget] if suffix_budget > 0 else []
+
+    prompt_ids = [BOS_ID, fim_prefix_id, *prefix_ids, fim_suffix_id, *suffix_ids, fim_middle_id]
+    avail_new = max(1, min(max_new_tokens, max_ctx - len(prompt_ids)))
+    return generate_tokens(
+        model=model,
+        tokenizer=tokenizer,
+        prompt_ids=prompt_ids,
+        max_new_tokens=avail_new,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        stop_ids=(EOS_ID, EOT_ID, fim_prefix_id, fim_suffix_id, fim_middle_id),
         device=device,
         seed=seed,
         on_token=on_token,

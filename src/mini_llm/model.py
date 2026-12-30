@@ -155,6 +155,12 @@ class CausalGroupedQueryAttention(nn.Module):
         self.w_k = nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
         self.w_v = nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
         self.w_o = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
+        self.q_norm: RMSNorm | None = (
+            RMSNorm(self.head_dim, eps=config.norm_eps) if config.qk_norm else None
+        )
+        self.k_norm: RMSNorm | None = (
+            RMSNorm(self.head_dim, eps=config.norm_eps) if config.qk_norm else None
+        )
 
     def forward(
         self,
@@ -172,6 +178,10 @@ class CausalGroupedQueryAttention(nn.Module):
         q = self.w_q(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.w_k(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.w_v(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         q = apply_rope(q, rope_cos, rope_sin, start_pos=start_pos)
         k = apply_rope(k, rope_cos, rope_sin, start_pos=start_pos)

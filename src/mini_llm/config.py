@@ -21,6 +21,7 @@ class ModelConfig:
     rope_theta: float = 10000.0
     norm_eps: float = 1e-6
     dropout: float = 0.0
+    qk_norm: bool = False
 
     def __post_init__(self) -> None:
         if self.vocab_size <= 263:
@@ -49,7 +50,7 @@ class ModelConfig:
         emb = self.vocab_size * self.d_model
         attn_per_layer = 2 * self.d_model * self.d_model + 2 * self.d_model * self.kv_dim
         mlp_per_layer = 3 * self.d_model * self.d_ff
-        norms_per_layer = 2 * self.d_model
+        norms_per_layer = 2 * self.d_model + (2 * self.head_dim if self.qk_norm else 0)
         per_layer = attn_per_layer + mlp_per_layer + norms_per_layer
         return emb + self.n_layers * per_layer + self.d_model
 
@@ -81,6 +82,7 @@ class ModelConfig:
             rope_theta=float(data.get("rope_theta", 10000.0)),
             norm_eps=float(data.get("norm_eps", 1e-6)),
             dropout=float(data.get("dropout", 0.0)),
+            qk_norm=bool(data.get("qk_norm", False)),
         )
 
 
@@ -170,6 +172,39 @@ MODEL_PRESETS: dict[str, ModelConfig] = {
         d_ff=1024,
         max_seq_len=512,
     ),
+    "code-micro": ModelConfig(
+        name="code-micro",
+        vocab_size=1024,
+        d_model=128,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=352,
+        max_seq_len=256,
+        qk_norm=True,
+    ),
+    "code-nano": ModelConfig(
+        name="code-nano",
+        vocab_size=4096,
+        d_model=192,
+        n_layers=4,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=512,
+        max_seq_len=512,
+        qk_norm=True,
+    ),
+    "code-tiny": ModelConfig(
+        name="code-tiny",
+        vocab_size=4096,
+        d_model=256,
+        n_layers=6,
+        n_heads=8,
+        n_kv_heads=2,
+        d_ff=688,
+        max_seq_len=768,
+        qk_norm=True,
+    ),
 }
 
 TRAIN_PRESETS: dict[str, TrainConfig] = {
@@ -206,6 +241,39 @@ TRAIN_PRESETS: dict[str, TrainConfig] = {
         log_interval=25,
         save_interval=200,
     ),
+    "code-micro": TrainConfig(
+        token_budget=102_400,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        seq_len=128,
+        lr=1e-3,
+        eval_interval=25,
+        eval_batches=4,
+        log_interval=10,
+        save_interval=50,
+    ),
+    "code-nano": TrainConfig(
+        token_budget=6_000_000,
+        micro_batch_size=8,
+        grad_accum_steps=2,
+        seq_len=512,
+        lr=1e-3,
+        eval_interval=100,
+        eval_batches=16,
+        log_interval=20,
+        save_interval=100,
+    ),
+    "code-tiny": TrainConfig(
+        token_budget=12_000_000,
+        micro_batch_size=4,
+        grad_accum_steps=4,
+        seq_len=768,
+        lr=8e-4,
+        eval_interval=100,
+        eval_batches=16,
+        log_interval=20,
+        save_interval=100,
+    ),
 }
 
 SFT_PRESETS: dict[str, SFTConfig] = {
@@ -238,6 +306,36 @@ SFT_PRESETS: dict[str, SFTConfig] = {
         eval_batches=20,
         log_interval=25,
         save_interval=150,
+    ),
+    "code-micro": SFTConfig(
+        epochs=2,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        lr=3e-4,
+        eval_interval=10,
+        eval_batches=4,
+        log_interval=5,
+        save_interval=20,
+    ),
+    "code-nano": SFTConfig(
+        epochs=2,
+        micro_batch_size=8,
+        grad_accum_steps=2,
+        lr=2.0e-4,
+        eval_interval=100,
+        eval_batches=16,
+        log_interval=20,
+        save_interval=100,
+    ),
+    "code-tiny": SFTConfig(
+        epochs=2,
+        micro_batch_size=4,
+        grad_accum_steps=4,
+        lr=1.5e-4,
+        eval_interval=100,
+        eval_batches=16,
+        log_interval=20,
+        save_interval=100,
     ),
 }
 

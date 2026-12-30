@@ -128,6 +128,10 @@ def quantize_model_int8(model: MiniLLM) -> MiniLLM:
         assert isinstance(src_blk, TransformerBlock) and isinstance(dst_blk, TransformerBlock)
         dst_blk.attn_norm.weight.data.copy_(src_blk.attn_norm.weight.detach().float().cpu())
         dst_blk.mlp_norm.weight.data.copy_(src_blk.mlp_norm.weight.detach().float().cpu())
+        if src_blk.attn.q_norm is not None and dst_blk.attn.q_norm is not None:
+            dst_blk.attn.q_norm.weight.data.copy_(src_blk.attn.q_norm.weight.detach().float().cpu())
+        if src_blk.attn.k_norm is not None and dst_blk.attn.k_norm is not None:
+            dst_blk.attn.k_norm.weight.data.copy_(src_blk.attn.k_norm.weight.detach().float().cpu())
 
         dst_blk.attn.w_q = QuantizedLinear.from_linear(src_blk.attn.w_q)  # type: ignore[assignment]
         dst_blk.attn.w_k = QuantizedLinear.from_linear(src_blk.attn.w_k)  # type: ignore[assignment]
@@ -152,6 +156,7 @@ class LoadedCheckpoint:
     stage: str
     quantization: str
     train_state: dict[str, Any] | None = None
+    system_prompt: str | None = None
 
 
 def save_checkpoint(
@@ -161,6 +166,7 @@ def save_checkpoint(
     stage: str,
     quantization: str | None = None,
     train_state: dict[str, Any] | None = None,
+    system_prompt: str | None = None,
 ) -> Path:
     """Save a self-contained, weights_only=True compatible checkpoint."""
     inferred_quant = QUANT_INT8 if model._tied_quantized_emb is not None else QUANT_NONE
@@ -179,6 +185,8 @@ def save_checkpoint(
         "tokenizer": tokenizer.to_dict(),
         "model_state": cpu_state,
     }
+    if system_prompt is not None:
+        payload["system_prompt"] = str(system_prompt)
     if train_state is not None:
         payload["train_state"] = train_state
 
@@ -218,6 +226,8 @@ def load_checkpoint(
     model.to(target_device)
 
     train_state = payload.get("train_state") if load_train_state else None
+    raw_sp = payload.get("system_prompt")
+    system_prompt = str(raw_sp) if raw_sp is not None else None
     return LoadedCheckpoint(
         model=model,
         config=config,
@@ -225,4 +235,5 @@ def load_checkpoint(
         stage=stage,
         quantization=quantization,
         train_state=train_state,
+        system_prompt=system_prompt,
     )
