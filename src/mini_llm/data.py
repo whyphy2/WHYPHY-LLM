@@ -81,13 +81,15 @@ def parse_instruct_block(raw_block: str) -> InstructBlock | None:
     in_story = False
 
     for line in text.splitlines():
-        if in_story:
-            story_lines.append(line)
-            continue
-
         stripped = line.strip()
         lower = stripped.lower()
-        if lower.startswith("summary:"):
+        # Fields can appear before or after the story, so any field label ends the story body
+        if lower.startswith(("summary:", "words:", "features:", "random sentence:")):
+            in_story = False
+
+        if in_story:
+            story_lines.append(line)
+        elif lower.startswith("summary:"):
             summary = stripped.split(":", 1)[1].strip()
         elif lower.startswith("words:"):
             words = stripped.split(":", 1)[1].strip()

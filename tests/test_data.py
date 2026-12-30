@@ -71,6 +71,26 @@ def test_parse_instruct_block_and_1a_converter() -> None:
     assert 0.15 < two_turn_ratio < 0.55
 
 
+def test_parse_instruct_block_with_summary_after_story() -> None:
+    # Real TinyStoriesInstruct records often place the summary after the story body
+    block = parse_instruct_block(
+        "Words: brave, lantern, forest\n"
+        "Story: \n"
+        "Once upon a time, a brave little fox found a lantern.\n"
+        "\n"
+        "He carried it home through the forest.\n"
+        "Summary: A brave fox finds a lantern and takes it home.\n"
+    )
+    assert block is not None
+    assert block.story == (
+        "Once upon a time, a brave little fox found a lantern.\n"
+        "\n"
+        "He carried it home through the forest."
+    )
+    assert block.summary == "A brave fox finds a lantern and takes it home."
+    assert block.words == "brave, lantern, forest"
+
+
 def test_chat_template_and_exact_assistant_only_loss_mask() -> None:
     tok = _make_tokenizer()
     turns = [
