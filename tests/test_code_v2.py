@@ -185,11 +185,16 @@ def test_language_lexer_edge_cases_and_python_sandbox_security() -> None:
 def test_self_made_dataset_domain_holdout_and_local_import(tmp_path: Path) -> None:
     data_dir = tmp_path / "code_data"
     stats = build_self_code_dataset(
-        data_dir=data_dir, n_pretrain=120, n_val=40, n_sft=120, n_sft_val=40, n_fim_val=20, seed=42
+        data_dir=data_dir, n_pretrain=120, n_val=40, n_sft=600, n_sft_val=40, n_fim_val=20, seed=42
     )
     assert stats["pretrain_train_docs"] == 120
-    assert stats["sft_train_fim_replay"] > 0
+    assert stats["sft_train_fim_replay"] >= 40
     assert stats["sft_train_id"] > 0 and stats["sft_train_en"] > 0
+    sft_rows = [json.loads(line) for line in (data_dir / "raw" / "sft_train.jsonl").read_text().splitlines()]
+    two_turn = sum(1 for r in sft_rows if r.get("type") == "chat" and len(r["turns"]) == 2)
+    textbook_share = sum(1 for r in sft_rows if r.get("source") == "textbook")
+    assert two_turn >= 100
+    assert textbook_share >= 100
 
     # Verify strict domain holdout (zero overlap between train and val domains!)
     train_domains = {d.key for d in TRAIN_DOMAINS}

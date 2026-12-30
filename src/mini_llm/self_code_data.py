@@ -323,7 +323,108 @@ ORDER BY 3 DESC;"""
             f"Buat kueri SQL yang menampilkan setiap `{d.category}` di `{d.plural}` dengan minimal {min_count} baris beserta {agg_id} `{d.metric}`.",
             f"`GROUP BY {d.category}` aggregates each group and `HAVING COUNT(*) >= {min_count}` filters out small groups.",
             f"`GROUP BY {d.category}` mengelompokkan data lalu `HAVING COUNT(*) >= {min_count}` menyaring grup kecil.",
+            "Why use `HAVING` instead of `WHERE` for `COUNT(*)`?",
+            "Kenapa memakai `HAVING` bukan `WHERE` untuk `COUNT(*)`?",
+            "`WHERE` filters rows before grouping, whereas `HAVING` filters grouped aggregate values.",
+            "`WHERE` menyaring baris sebelum pengelompokan, sedangkan `HAVING` menyaring hasil agregasi grup.",
         ),
+    ]
+
+
+def _synth_sql_relational(d: DomainSpec, rng: random.Random) -> list[SynthSample]:
+    """Synthesize diverse SQL patterns (LEFT JOIN anti-join, IS NULL, INNER JOIN, CTE) across domains."""
+    pattern = rng.choice(["left_join_unmatched", "is_null_filter", "inner_join_summary", "running_total"])
+    if pattern == "left_join_unmatched":
+        sql_code = f"""SELECT
+    p.{d.id_field},
+    p.{d.label}
+FROM {d.plural} AS p
+LEFT JOIN {d.entity}_reviews AS r
+    ON r.{d.id_field} = p.{d.id_field}
+WHERE r.{d.id_field} IS NULL
+ORDER BY p.{d.id_field} ASC;"""
+        return [
+            SynthSample(
+                "sql", "sql_relational", d.key, sql_code,
+                f"Write a SQL query using `LEFT JOIN` to find `{d.plural}` that have no matching rows in `{d.entity}_reviews`.",
+                f"Buat kueri SQL memakai `LEFT JOIN` untuk mencari `{d.plural}` yang belum punya data di `{d.entity}_reviews`.",
+                f"`LEFT JOIN` keeps every row from `{d.plural}`, and `WHERE r.{d.id_field} IS NULL` selects only unmatched records.",
+                f"`LEFT JOIN` mempertahankan semua baris `{d.plural}`, lalu `WHERE r.{d.id_field} IS NULL` memilih baris yang tidak punya pasangan.",
+                "Why use `IS NULL` instead of `= NULL`?",
+                "Kenapa memakai `IS NULL` bukan `= NULL`?",
+                "In SQL, `= NULL` evaluates to UNKNOWN and returns zero rows; `IS NULL` is required to test for missing values.",
+                "Di SQL, `= NULL` menghasilkan UNKNOWN sehingga mengembalikan nol baris; `IS NULL` wajib dipakai untuk mengecek nilai kosong.",
+            )
+        ]
+    if pattern == "is_null_filter":
+        sql_code = f"""SELECT
+    {d.id_field},
+    {d.label},
+    {d.category}
+FROM {d.plural}
+WHERE owner_id IS NULL
+ORDER BY {d.id_field} ASC;"""
+        return [
+            SynthSample(
+                "sql", "sql_relational", d.key, sql_code,
+                f"Write a SQL query selecting all `{d.plural}` where `owner_id` is NULL.",
+                f"Buat kueri SQL untuk menampilkan semua `{d.plural}` yang kolom `owner_id`-nya kosong (`IS NULL`).",
+                "`WHERE owner_id IS NULL` matches rows with missing owners reliably.",
+                "`WHERE owner_id IS NULL` menyaring baris yang belum memiliki pemilik secara tepat.",
+                "How do you find rows that DO have an owner?",
+                "Bagaimana cara mencari baris yang SUDAH memiliki pemilik?",
+                "Change the condition to `WHERE owner_id IS NOT NULL`.",
+                "Ubah kondisinya menjadi `WHERE owner_id IS NOT NULL`.",
+            )
+        ]
+    if pattern == "inner_join_summary":
+        sql_code = f"""SELECT
+    c.{d.category},
+    COUNT(p.{d.id_field}) AS total_items,
+    SUM(p.{d.metric}) AS total_{d.metric}
+FROM {d.plural} AS p
+INNER JOIN {d.category}_catalog AS c
+    ON c.{d.category} = p.{d.category}
+GROUP BY c.{d.category}
+ORDER BY total_{d.metric} DESC;"""
+        return [
+            SynthSample(
+                "sql", "sql_relational", d.key, sql_code,
+                f"Write a SQL `INNER JOIN` query summing `{d.metric}` per `{d.category}` across `{d.plural}` and `{d.category}_catalog`.",
+                f"Buat kueri SQL `INNER JOIN` untuk menjumlahkan `{d.metric}` per `{d.category}` antara `{d.plural}` dan `{d.category}_catalog`.",
+                "`INNER JOIN` matches valid categories and `GROUP BY` sums `{d.metric}` ordered highest first.",
+                "`INNER JOIN` mencocokkan kategori yang valid lalu `GROUP BY` menjumlahkan nilai terurut dari yang terbesar.",
+                "What changes if you switch `INNER JOIN` to `LEFT JOIN`?",
+                "Apa bedanya jika `INNER JOIN` diganti `LEFT JOIN`?",
+                "`LEFT JOIN` keeps rows even when there is no matching catalog entry.",
+                "`LEFT JOIN` tetap mempertahankan baris meski tidak ada pasangan di tabel katalog.",
+            )
+        ]
+    sql_code = f"""WITH daily AS (
+    SELECT
+        {d.category},
+        SUM({d.metric}) AS cat_total
+    FROM {d.plural}
+    GROUP BY {d.category}
+)
+SELECT
+    {d.category},
+    cat_total,
+    SUM(cat_total) OVER (ORDER BY {d.category} ASC) AS running_total
+FROM daily
+ORDER BY {d.category} ASC;"""
+    return [
+        SynthSample(
+            "sql", "sql_relational", d.key, sql_code,
+            f"Write a SQL CTE query computing a running total of `{d.metric}` across `{d.category}` in `{d.plural}`.",
+            f"Buat kueri SQL memakai CTE untuk menghitung total kumulatif `{d.metric}` per `{d.category}` di `{d.plural}`.",
+            "The CTE aggregates totals per category first, then `SUM(cat_total) OVER (ORDER BY ...)` builds the cumulative sum.",
+            "CTE menjumlahkan total tiap kategori lebih dulu, lalu `SUM(cat_total) OVER (ORDER BY ...)` menghitung akumulasinya.",
+            "Why aggregate inside a CTE before calling the window function?",
+            "Kenapa diagregasi di CTE dulu sebelum memanggil fungsi jendela?",
+            "So each category appears once as a clean row before the running total is accumulated.",
+            "Supaya tiap kategori muncul satu baris rapi sebelum dijumlahkan secara kumulatif.",
+        )
     ]
 
 
@@ -833,12 +934,12 @@ def _synth_code_trace_and_translate(d: DomainSpec, rng: random.Random) -> list[S
 
 
 def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSample]:
-    """Generate execution-verified pure utility algorithms (even sum, max/min, average, unique, palindrome)."""
-    variant = rng.choice(["sum_even", "find_max", "safe_avg", "unique_tags", "binary_search"])
+    """Generate execution-verified pure utility algorithms with bilingual 2-turn follow-ups."""
+    variant = rng.choice(["sum_even", "find_max", "safe_avg", "unique_tags", "binary_search", "palindrome"])
     samples: list[SynthSample] = []
 
     if variant == "sum_even":
-        fn = f"sum_even_{d.metric}"
+        fn = rng.choice([f"sum_even_{d.metric}", "sum_even"])
         py_code = f"""def {fn}(nums: list[int]) -> int:
     total = 0
     for n in nums:
@@ -849,10 +950,14 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
             samples.append(
                 SynthSample(
                     "python", "pure_algo", d.key, py_code,
-                    f"Write a Python function `{fn}(nums: list[int]) -> int` returning the sum of all even `{d.metric_label_en}` integers.",
-                    f"Buat fungsi Python `{fn}(nums: list[int]) -> int` yang menjumlahkan semua angka genap `{d.metric_label_id}`.",
+                    f"Write a Python function `{fn}(nums: list[int]) -> int` returning the sum of all even integers in `nums`.",
+                    f"Buat fungsi Python `{fn}(nums: list[int]) -> int` yang menjumlahkan semua angka genap di `nums`.",
                     "It iterates through `nums`, checks `n % 2 == 0`, and accumulates even values cleanly (returning `0` on empty input).",
                     "Fungsi melewati `nums`, mengecek `n % 2 == 0`, dan menjumlahkan angka genap (mengembalikan `0` jika kosong).",
+                    "What happens if the input list is empty?",
+                    "Apa yang terjadi jika list input kosong?",
+                    "The loop does not run and `total` stays `0`, so it safely returns `0`.",
+                    "Loop tidak berjalan dan `total` tetap `0`, sehingga aman mengembalikan `0`.",
                 )
             )
         js_fn = f"sumEven{d.metric.title().replace('_', '')}"
@@ -872,10 +977,14 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
                 f"Buat fungsi JavaScript `{js_fn}(nums)` untuk menjumlahkan semua angka genap.",
                 "A simple `for...of` loop checks `n % 2 === 0` and adds matching numbers to `total`.",
                 "Loop `for...of` memeriksa `n % 2 === 0` lalu menjumlahkan angka yang cocok ke `total`.",
+                "What does it return when given an empty array?",
+                "Apa hasilnya jika diberi array kosong?",
+                "It safely returns `0`.",
+                "Fungsi aman mengembalikan `0`.",
             )
         )
     elif variant == "find_max":
-        fn = f"find_max_{d.metric}"
+        fn = rng.choice([f"find_max_{d.metric}", "find_max"])
         py_code = f"""def {fn}(nums: list[int]) -> int:
     if not nums:
         return 0
@@ -889,9 +998,13 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
                 SynthSample(
                     "python", "pure_algo", d.key, py_code,
                     f"Write a Python function `{fn}(nums: list[int]) -> int` returning the maximum value or `0` if empty.",
-                    f"Buat fungsi Python `{fn}(nums: list[int]) -> int` yang mengembalikan nilai maksimum atau `0` jika kosong.",
+                    f"Buat fungsi Python `{fn}(nums: list[int]) -> int` yang mengembalikan angka terbesar di `nums`, atau `0` jika list kosong.",
                     "It guards empty lists first, initializes `best = nums[0]`, and scans linearly in O(n) time.",
-                    "Fungsi mengecek list kosong lebih dulu, memulai `best = nums[0]`, lalu memindai linear dalam O(n).",
+                    "Fungsi mengecek list kosong lebih dulu, memulai `best = nums[0]`, lalu memindai linear dalam waktu O(n).",
+                    "What happens if the input list is empty?",
+                    "Apa yang terjadi jika list input kosong?",
+                    "Because of `if not nums: return 0`, it avoids an IndexError and returns `0` immediately.",
+                    "Karena ada penjaga `if not nums: return 0`, fungsi tidak mengalami IndexError dan langsung mengembalikan `0`.",
                 )
             )
         ts_fn = f"findMax{d.metric.title().replace('_', '')}"
@@ -914,10 +1027,14 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
                 f"Buat fungsi TypeScript `{ts_fn}(nums: readonly number[]): number` yang mengembalikan angka terbesar atau `0` saat kosong.",
                 "Handling `nums.length === 0` avoids `undefined` access and keeps the return type strictly `number`.",
                 "Menangani `nums.length === 0` mencegah akses `undefined` dan menjaga tipe kembalian tetap `number`.",
+                "What is its time complexity?",
+                "Berapa kompleksitas waktunya?",
+                "It scans the array once in O(n) time and O(1) extra space.",
+                "Fungsi memindai array sekali dalam waktu O(n) dan memori tambahan O(1).",
             )
         )
     elif variant == "safe_avg":
-        fn = f"average_{d.metric}"
+        fn = rng.choice([f"average_{d.metric}", "average"])
         py_code = f"""def {fn}(nums: list[float]) -> float:
     if not nums:
         return 0.0
@@ -927,13 +1044,17 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
                 SynthSample(
                     "python", "pure_algo", d.key, py_code,
                     f"Write a Python function `{fn}(nums: list[float]) -> float` returning the average or `0.0` if empty.",
-                    f"Buat fungsi Python `{fn}(nums: list[float]) -> float` yang mengembalikan rata-rata atau `0.0` jika kosong.",
+                    f"Buat fungsi Python `{fn}(nums: list[float]) -> float` yang mengembalikan rata-rata angka, atau `0.0` jika kosong.",
                     "Returning `0.0` on empty input prevents `ZeroDivisionError`.",
                     "Mengembalikan `0.0` saat input kosong mencegah `ZeroDivisionError`.",
+                    "What happens if the input list is empty?",
+                    "Apa yang terjadi jika list input kosong?",
+                    "The guard `if not nums` returns `0.0` safely instead of dividing by zero.",
+                    "Penjaga `if not nums` langsung mengembalikan `0.0` dengan aman tanpa membagi dengan nol.",
                 )
             )
     elif variant == "unique_tags":
-        fn = f"unique_{d.label}s"
+        fn = rng.choice([f"unique_{d.label}s", "unique_ordered"])
         py_code = f"""def {fn}(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -946,14 +1067,43 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
             samples.append(
                 SynthSample(
                     "python", "pure_algo", d.key, py_code,
-                    f"Write a Python function `{fn}(items: list[str]) -> list[str]` removing duplicate `{d.label}` strings in order.",
-                    f"Buat fungsi Python `{fn}(items: list[str]) -> list[str]` untuk menghapus duplikat `{d.label}` sambil menjaga urutan.",
+                    f"Write a Python function `{fn}(items: list[str]) -> list[str]` removing duplicates while preserving order.",
+                    f"Buat fungsi Python `{fn}(items: list[str]) -> list[str]` untuk menghapus duplikat sambil menjaga urutan.",
                     "Tracking seen strings in a `set` preserves original first-seen order in O(n) time.",
                     "Melacak string di `set` menjaga urutan kemunculan pertama dalam waktu O(n).",
+                    "Why use a `set` for `seen` instead of checking `if item not in out`?",
+                    "Kenapa memakai `set` untuk `seen` bukan mengecek `if item not in out`?",
+                    "`set` lookup is O(1) average time, keeping the whole function O(n) instead of O(n^2).",
+                    "Pencarian di `set` berjalan O(1), sehingga seluruh fungsi tetap O(n) bukan O(n^2).",
+                )
+            )
+    elif variant == "palindrome":
+        fn = "is_palindrome"
+        py_code = """def is_palindrome(text: str) -> bool:
+    cleaned = [ch.lower() for ch in text if ch.isalnum()]
+    left, right = 0, len(cleaned) - 1
+    while left < right:
+        if cleaned[left] != cleaned[right]:
+            return False
+        left += 1
+        right -= 1
+    return True"""
+        if _verify_python_and_eval(py_code, fn, ("Level",))[1] is True:
+            samples.append(
+                SynthSample(
+                    "python", "pure_algo", d.key, py_code,
+                    "Write a Python function `is_palindrome(text: str) -> bool` checking whether `text` is a palindrome ignoring case and spaces.",
+                    "Buat fungsi Python `is_palindrome(text: str) -> bool` untuk mengecek apakah string adalah palindrom (abaikan huruf besar/kecil dan spasi).",
+                    "It keeps lowercase alphanumeric characters and compares symmetrically from both ends with two pointers.",
+                    "Fungsi menyaring karakter alfanumerik huruf kecil lalu membandingkan dari kedua ujung dengan dua pointer.",
+                    "What happens if the input string is empty?",
+                    "Apa yang terjadi jika string input kosong?",
+                    "An empty string produces an empty `cleaned` list and returns `True`.",
+                    "String kosong menghasilkan `cleaned` kosong dan mengembalikan `True`.",
                 )
             )
     else:
-        fn = f"search_{d.metric}"
+        fn = rng.choice([f"search_{d.metric}", "binary_search"])
         py_code = f"""def {fn}(nums: list[int], target: int) -> int:
     left, right = 0, len(nums) - 1
     while left <= right:
@@ -969,10 +1119,14 @@ def _synth_pure_algorithms(d: DomainSpec, rng: random.Random) -> list[SynthSampl
             samples.append(
                 SynthSample(
                     "python", "pure_algo", d.key, py_code,
-                    f"Write a Python binary search function `{fn}(nums: list[int], target: int) -> int`.",
-                    f"Buat fungsi binary search Python `{fn}(nums: list[int], target: int) -> int`.",
+                    f"Write a Python function `{fn}(nums: list[int], target: int) -> int` for binary search on a sorted list.",
+                    f"Buat fungsi Python `{fn}(nums: list[int], target: int) -> int` untuk binary search pada list yang sudah terurut.",
                     "It halves the sorted search interval each step, returning the index or `-1` in O(log n).",
-                    "Fungsi membelah rentang pencarian terurut tiap langkah, mengembalikan indeks atau `-1` dalam O(log n).",
+                    "Fungsi membelah rentang pencarian terurut tiap langkah, mengembalikan indeks atau `-1` dalam waktu O(log n).",
+                    "What happens if the input list is empty?",
+                    "Apa yang terjadi jika list input kosong?",
+                    "If `nums` is empty, `right` is `-1`, so the loop never runs and it safely returns `-1`.",
+                    "Jika `nums` kosong, `right` bernilai `-1`, sehingga loop tidak berjalan dan langsung mengembalikan `-1`.",
                 )
             )
     return samples
@@ -1003,44 +1157,53 @@ def _format_sft_answer(language: str, code: str, explanation: str) -> str:
     return f"```{language}\n{code.strip()}\n```\n\n{explanation.strip()}"
 
 
-def _lesson_to_samples(lesson: TextbookLesson) -> tuple[str, list[dict[str, Any]]]:
+_EN_PARAPHRASE_PREFIXES: tuple[str, ...] = (
+    "",
+    "Please help me with this: ",
+    "Can you show how to solve this? ",
+    "Give a clean solution: ",
+    "Implement the following clearly: ",
+)
+_ID_PARAPHRASE_PREFIXES: tuple[str, ...] = (
+    "",
+    "Tolong bantu buatkan: ",
+    "Bisa berikan contoh kode bersih? ",
+    "Tuliskan implementasi berikut dengan rapi: ",
+    "Bagaimana cara membuat ini? ",
+)
+
+
+def _lesson_to_samples(lesson: TextbookLesson, rng: random.Random, repeats: int = 1) -> tuple[str, list[dict[str, Any]]]:
     doc = _with_header(lesson.language, lesson.code)
-    sft_rows: list[dict[str, Any]] = [
-        # English single-turn
-        {
-            "type": "chat",
-            "language": lesson.language,
-            "lang_human": "en",
-            "turns": [[lesson.prompt_en, _format_sft_answer(lesson.language, lesson.code, lesson.explanation_en)]],
-        },
-        # Indonesian single-turn
-        {
-            "type": "chat",
-            "language": lesson.language,
-            "lang_human": "id",
-            "turns": [[lesson.prompt_id, _format_sft_answer(lesson.language, lesson.code, lesson.explanation_id)]],
-        },
-        # English 2-turn
-        {
-            "type": "chat",
-            "language": lesson.language,
-            "lang_human": "en",
-            "turns": [
-                [lesson.prompt_en, _format_sft_answer(lesson.language, lesson.code, lesson.explanation_en)],
-                [lesson.followup_q_en, lesson.followup_a_en],
-            ],
-        },
-        # Indonesian 2-turn
-        {
-            "type": "chat",
-            "language": lesson.language,
-            "lang_human": "id",
-            "turns": [
-                [lesson.prompt_id, _format_sft_answer(lesson.language, lesson.code, lesson.explanation_id)],
-                [lesson.followup_q_id, lesson.followup_a_id],
-            ],
-        },
-    ]
+    sft_rows: list[dict[str, Any]] = []
+    for rep in range(repeats):
+        en_pfx = _EN_PARAPHRASE_PREFIXES[rep % len(_EN_PARAPHRASE_PREFIXES)]
+        id_pfx = _ID_PARAPHRASE_PREFIXES[rep % len(_ID_PARAPHRASE_PREFIXES)]
+        p_en = f"{en_pfx}{lesson.prompt_en}" if en_pfx else lesson.prompt_en
+        p_id = f"{id_pfx}{lesson.prompt_id}" if id_pfx else lesson.prompt_id
+        ans_en = _format_sft_answer(lesson.language, lesson.code, lesson.explanation_en)
+        ans_id = _format_sft_answer(lesson.language, lesson.code, lesson.explanation_id)
+
+        sft_rows.extend(
+            [
+                {"type": "chat", "language": lesson.language, "lang_human": "en", "source": "textbook", "turns": [[p_en, ans_en]]},
+                {"type": "chat", "language": lesson.language, "lang_human": "id", "source": "textbook", "turns": [[p_id, ans_id]]},
+                {
+                    "type": "chat",
+                    "language": lesson.language,
+                    "lang_human": "en",
+                    "source": "textbook",
+                    "turns": [[p_en, ans_en], [lesson.followup_q_en, lesson.followup_a_en]],
+                },
+                {
+                    "type": "chat",
+                    "language": lesson.language,
+                    "lang_human": "id",
+                    "source": "textbook",
+                    "turns": [[p_id, ans_id], [lesson.followup_q_id, lesson.followup_a_id]],
+                },
+            ]
+        )
     return doc, sft_rows
 
 
@@ -1051,26 +1214,33 @@ def _generate_domain_samples(
     rng: random.Random,
     include_textbook: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Generate verified, deduplicated pretrain docs, bilingual SFT rows, and FIM samples."""
+    """Generate verified, deduplicated pretrain docs, balanced bilingual SFT rows, and FIM samples."""
     pretrain_rows: list[dict[str, Any]] = []
     sft_rows: list[dict[str, Any]] = []
     fim_rows: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
 
     if include_textbook:
+        # Upsample paraphrased hand-authored textbook lessons to ~28% of target_sft (capped cleanly for small runs)
+        textbook_cap = max(4, int(target_sft * 0.28))
+        repeats = max(1, min(12, textbook_cap // max(1, len(TEXTBOOK_LESSONS) * 4)))
+        tb_sft_pool: list[dict[str, Any]] = []
         for lesson in TEXTBOOK_LESSONS:
             ok, _ = check_code_structure(lesson.code, lesson.language)
             if not ok:
                 continue
-            doc, lesson_sft = _lesson_to_samples(lesson)
+            doc, lesson_sft = _lesson_to_samples(lesson, rng, repeats=repeats)
             h = _sha256_norm(doc)
             if h not in seen_hashes:
                 seen_hashes.add(h)
                 pretrain_rows.append({"language": lesson.language, "domain": "textbook", "text": doc})
-                fim = _make_fim_split(doc, rng)
-                if fim is not None:
-                    fim_rows.append({"language": lesson.language, "prefix": fim[0], "suffix": fim[1], "middle": fim[2]})
-            sft_rows.extend(lesson_sft)
+                for _ in range(3):
+                    fim = _make_fim_split(doc, rng)
+                    if fim is not None:
+                        fim_rows.append({"language": lesson.language, "prefix": fim[0], "suffix": fim[1], "middle": fim[2]})
+            tb_sft_pool.extend(lesson_sft)
+        rng.shuffle(tb_sft_pool)
+        sft_rows.extend(tb_sft_pool[:textbook_cap])
 
     generators = [
         _synth_filter_threshold,
@@ -1082,12 +1252,14 @@ def _generate_domain_samples(
         _synth_bug_fixes,
         _synth_code_trace_and_translate,
         _synth_pure_algorithms,
+        _synth_sql_relational,
     ]
 
-    # Synthesize diverse verified samples until target counts or cap reached
-    max_rounds = max(target_pretrain, target_sft) * 3
+    # Reserve ~15% of target_sft for balanced 4-language FIM replay
+    chat_sft_cap = max(1, int(target_sft * 0.85))
+    max_rounds = max(target_pretrain, target_sft) * 4
     rounds = 0
-    while (len(pretrain_rows) < target_pretrain or len(sft_rows) < target_sft) and rounds < max_rounds:
+    while (len(pretrain_rows) < target_pretrain or len(sft_rows) < chat_sft_cap) and rounds < max_rounds:
         rounds += 1
         domain = rng.choice(domains)
         gen_fn = rng.choice(generators)
@@ -1108,29 +1280,35 @@ def _generate_domain_samples(
                 if fim is not None:
                     fim_rows.append({"language": sample.language, "prefix": fim[0], "suffix": fim[1], "middle": fim[2]})
 
-            if len(sft_rows) < target_sft:
-                # 50% Indonesian / 50% English, ~25% 2-turn when follow-up exists
+            if len(sft_rows) < chat_sft_cap:
+                # 50% Indonesian / 50% English, ~40% 2-turn when follow-up exists
                 use_id = rng.random() < 0.5
                 if use_id:
                     t1 = [sample.prompt_id, _format_sft_answer(sample.language, sample.code, sample.explanation_id)]
-                    if sample.followup_q_id and rng.random() < 0.35:
+                    if sample.followup_q_id and rng.random() < 0.45:
                         turns = [t1, [sample.followup_q_id, sample.followup_a_id]]
                     else:
                         turns = [t1]
                     sft_rows.append({"type": "chat", "language": sample.language, "lang_human": "id", "turns": turns})
                 else:
                     t1 = [sample.prompt_en, _format_sft_answer(sample.language, sample.code, sample.explanation_en)]
-                    if sample.followup_q_en and rng.random() < 0.35:
+                    if sample.followup_q_en and rng.random() < 0.45:
                         turns = [t1, [sample.followup_q_en, sample.followup_a_en]]
                     else:
                         turns = [t1]
                     sft_rows.append({"type": "chat", "language": sample.language, "lang_human": "en", "turns": turns})
 
-    # Inject 10% FIM replay into SFT so sft_int8.pt preserves both chat and complete-fim
-    n_fim_replay = min(len(fim_rows), max(1, int(len(sft_rows) * 0.10)))
-    rng.shuffle(fim_rows)
-    for item in fim_rows[:n_fim_replay]:
-        sft_rows.append({"type": "fim", **item})
+    # Balanced 4-language 15% FIM replay inside SFT so sft_int8.pt stays sharp on complete-fim
+    fim_by_lang: dict[str, list[dict[str, Any]]] = {lg: [] for lg in LANGUAGE_HEADERS}
+    for item in fim_rows:
+        fim_by_lang[item["language"]].append(item)
+    for lst in fim_by_lang.values():
+        rng.shuffle(lst)
+    n_fim_replay = max(4, target_sft - len(sft_rows))
+    per_lg = max(1, n_fim_replay // len(LANGUAGE_HEADERS))
+    for lg in LANGUAGE_HEADERS:
+        for item in fim_by_lang[lg][:per_lg]:
+            sft_rows.append({"type": "fim", **item})
 
     rng.shuffle(pretrain_rows)
     rng.shuffle(sft_rows)
