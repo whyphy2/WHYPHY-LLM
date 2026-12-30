@@ -1,0 +1,18 @@
+# Virtual environments & build artifacts
+.venv/
+*.egg-info/
+dist/
+build/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Datasets & training outputs (large / regenerable)
+data/
+runs/
+
+# OS & editor junk
+.DS_Store
+.vscode/
+.idea/
